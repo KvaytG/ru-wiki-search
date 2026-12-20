@@ -64,3 +64,49 @@ def test_not_found_is_none(resp):
 def test_failures_raise_wiki_api_error(session):
     with pytest.raises(WikiApiError):
         WikiClient(session).get_summary("X")
+
+
+# -- get_redirects (Action API) ---------------------------------------------------
+
+from wiki_search.internal import get_redirects
+
+
+class ActionSession(Session):
+    """Отвечает по params['titles'] и по наличию rdcontinue (пагинация)."""
+    def __init__(self, pages):
+        super().__init__()
+        self.pages, self.calls = pages, []
+
+    def get(self, url, params=None, **kw):
+        self.calls.append(dict(params))
+        return Resp(200, self.pages[(params["titles"], params.get("rdcontinue"))])
+
+
+def page_resp(title, redirects=(), cont=None, **extra):
+    data = {"query": {"pages": [{"title": title, "redirects": [{"title": r} for r in redirects], **extra}]}}
+    if cont:
+        data["continue"] = {"rdcontinue": cont, "continue": "||"}
+    return data
+
+
+def test_get_redirects_paginates_and_resolves():
+    s = ActionSession({
+        ("ООН", None): page_resp("Организация Объединённых Наций", ["ООН", "UN"], cont="next"),
+        ("ООН", "next"): page_resp("Организация Объединённых Наций", ["Объединённые нации"]),
+    })
+    canonical, aliases = get_redirects(s, "ООН")
+    assert canonical == "Организация Объединённых Наций"
+    assert aliases == ["ООН", "UN", "Объединённые нации"]
+    assert s.calls[0]["redirects"] == "1" and s.calls[0]["rdnamespace"] == "0" and s.calls[1]["rdcontinue"] == "next"
+
+
+def test_get_redirects_cap_missing_and_errors():
+    s = ActionSession({("X", None): page_resp("X", ["a", "b", "c"], cont="more")})
+    assert get_redirects(s, "X", max_aliases=2) == ("X", ["a", "b"])                  # остановились по лимиту
+    assert get_redirects(ActionSession({("Нет", None): {"query": {"pages": [{"title": "Нет", "missing": True}]}}}), "Нет") == (None, [])
+    with pytest.raises(WikiApiError):
+        get_redirects(Session(resp=Resp(200, {"error": {"code": "bad"}})), "X")
+    with pytest.raises(WikiApiError):
+        get_redirects(Session(resp=Resp(500, {})), "X")
+    with pytest.raises(WikiApiError):
+        get_redirects(Session(exc=requests.ConnectionError("down")), "X")

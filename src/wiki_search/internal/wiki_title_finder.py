@@ -1,5 +1,5 @@
 #
-# wiki_title_finder.py
+# wiki_title_finder.py — поиск заголовков по локальному индексу
 #
 from __future__ import annotations
 
@@ -22,17 +22,20 @@ from .text import collapse_spaces, normalize_text, split_words
 logger = logging.getLogger(__name__)
 
 CANDIDATE_LIMIT = 1000
+HAS_TITLE_LIMIT = 20_000
 
 
 def _phrase(text: str) -> str:
+    """Строка в виде FTS5-фразы (внутри кавычек спецсимволов нет, кавычки удваиваются)."""
     return '"' + text.replace('"', '""') + '"'
 
 
 @dataclass(frozen=True)
 class CandidateSet:
-    query_lower: str
+    """Кандидаты из индекса. Не зависят от весов ранжирования."""
+    query_lower: str                  # query.strip().lower() — для признаков
     query_lemmas: str
-    rows: list[tuple[str, str]] = field(default_factory=list)
+    rows: list[tuple[str, str]] = field(default_factory=list)  # (заголовок, леммы), в порядке bm25
 
 
 class WikiTitleFinder:
@@ -58,6 +61,8 @@ class WikiTitleFinder:
         self._conn: sqlite3.Connection | None = None
         self._lock = threading.Lock()
 
+    # -- жизненный цикл ------------------------------------------------------
+
     @property
     def ranking(self) -> RankingConfig:
         return self._ranking
@@ -67,13 +72,14 @@ class WikiTitleFinder:
         return self._data_dir
 
     def load(self) -> None:
+        """Открывает индекс; при необходимости скачивает дамп и собирает его (долго, один раз)."""
         if self._conn is not None:
             return
 
         owned: list[requests.Session] = []
 
         def session_factory() -> requests.Session:
-            if self._session is not None:
+            if self._session is not None:  # внешнюю сессию не закрываем
                 return self._session
             session = make_session(self._user_agent)
             owned.append(session)
@@ -113,9 +119,12 @@ class WikiTitleFinder:
             pass
 
     def info(self) -> dict[str, str]:
+        """Метаданные индекса: дата дампа, число заголовков, версия схемы и т.д."""
         self.load()
         with self._lock:
             return dict(self._conn.execute("SELECT key, value FROM meta"))  # type: ignore[union-attr]
+
+    # -- запросы к индексу ------------------------------------------------------
 
     def _query(self, sql: str, params: tuple) -> list[tuple]:
         assert self._conn is not None
@@ -126,7 +135,7 @@ class WikiTitleFinder:
                 logger.debug("FTS query failed (%s): %s", params, e)
                 return []
 
-    def _fts(self, match: str, limit: int) -> list[tuple]:
+    def _fts(self, match: str, limit: int) -> list[tuple[str, str]]:
         return self._query(
             "SELECT title, lemmas FROM titles_fts WHERE titles_fts MATCH ? ORDER BY rank LIMIT ?",
             (match, limit),
@@ -137,6 +146,7 @@ class WikiTitleFinder:
         return [(t, self._lemmatizer.lemmatize_text(t)) for (t,) in rows]
 
     def candidates(self, query: str, limit: int = CANDIDATE_LIMIT) -> CandidateSet:
+        """Кандидаты из индекса для запроса (без ранжирования по формуле)."""
         self.load()
         q = query.strip()
         words = split_words(q)
@@ -147,33 +157,46 @@ class WikiTitleFinder:
         rows = self._fetch(words, collapse_spaces(normalize_text(q)), limit)
         return CandidateSet(q.lower(), query_lemmas, rows)
 
-    def _fetch(self, words: list[str], norm_query: str, limit: int) -> list[tuple]:
+    def _fetch(self, words: list[str], norm_query: str, limit: int) -> list[tuple[str, str]]:
+        # Триграммы не умеют искать слова короче 3 символов. Раньше одно такое слово
+        # («Москва и Петербург») обнуляло строгий запрос; теперь они в MATCH не участвуют
+        # и учитываются только при рескоринге (схожесть всей строки запроса).
         long_words = [w for w in words if len(w) >= MIN_FTS_LEN]
+
         if long_words:
             groups = []
             for w in dict.fromkeys(long_words):
-                lemma = self._lemmatizer.lemma(w)
-                alts = [w] if lemma == w or len(lemma) < MIN_FTS_LEN else [w, lemma]
+                alts = [a for a in dict.fromkeys([w, *self._lemmatizer.lemma_variants(w)])
+                        if len(a) >= MIN_FTS_LEN]
                 groups.append("(" + " OR ".join(_phrase(a) for a in alts) + ")")
             rows = self._fts(" AND ".join(groups), limit)
             if not rows and len(groups) > 1:
                 rows = self._fts(" OR ".join(groups), limit)
             return rows
+
+        # Все слова короче 3 символов («ИИ», «Ра», «Я и ты»).
         if len(norm_query) >= MIN_FTS_LEN:
+            # В триграммах пробелы тоже участвуют, поэтому фраза целиком ищется как подстрока.
             return self._fts(_phrase(norm_query), limit)
         return self._short(norm_query)
 
     def has_title(self, title: str) -> bool:
+        """Есть ли заголовок в индексе (без учёта регистра, ё/е и лишних пробелов)."""
         self.load()
         norm = collapse_spaces(normalize_text(title))
         words = split_words(title)
         if not words:
             return False
-        rows = self._fetch(words, norm, CANDIDATE_LIMIT)
+        # Те же кандидаты, что и в find(): в индексе нет «чистой» строки заголовка для
+        # точного поиска (в title стоит «ё», в lemmas — только леммы), поэтому ищем по словам
+        # и сравниваем заголовок целиком уже здесь.
+        # Лимит больше обычного: ложное «нет в индексе» хуже лишней сотни строк.
+        rows = self._fetch(words, norm, HAS_TITLE_LIMIT)
         return any(collapse_spaces(normalize_text(t)) == norm for t, _ in rows)
 
-    @staticmethod
-    def features(cands: CandidateSet) -> list[Features]:
+    # -- ранжирование --------------------------------------------------------
+
+    def features(self, cands: CandidateSet) -> list[Features]:
         return [
             extract_features(cands.query_lower, cands.query_lemmas, title, lemmas)
             for title, lemmas in cands.rows
@@ -185,4 +208,5 @@ class WikiTitleFinder:
         return [cands.rows[i][0] for i in order[:top_n]]
 
     def find(self, query: str, top_n: int = 10) -> list[str]:
+        """Лучшие заголовки по убыванию релевантности."""
         return self.rank(self.candidates(query), top_n)

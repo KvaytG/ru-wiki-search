@@ -14,6 +14,11 @@
 «relevant» — словарь «заголовок → градация релевантности» (целое > 0, больше = лучше) либо
 список заголовков (все с градацией 1). Заголовки сравниваются без учёта регистра и ё/е.
 
+Редиректы. В индексе есть и редиректы («Альберт Эйнштейн» ведёт на «Эйнштейн, Альберт»); search()
+разрешает их через API, и пользователь получает правильную статью. Поэтому метрика должна считать
+верным любой редирект на нужную статью. Для этого есть режим --expand-aliases (нужен интернет):
+он добавляет в бенчмарк поле "aliases" со всеми редиректами ожидаемых статей.
+
 Как это работает: кандидаты из индекса и признаки пар «запрос — заголовок» не зависят от
 весов, поэтому считаются один раз; дальше Optuna перебирает веса, а скор и NDCG считаются
 векторно. Бенчмарк делится на обучающую и валидационную части, выигрыш оценивается на
@@ -26,11 +31,14 @@ import json
 import math
 import random
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping, Sequence
 
-from .internal import PROJECT_NAME, PROJECT_VERSION, RankingConfig, WikiTitleFinder, is_valid_email
+from .internal import (
+    PROJECT_NAME, PROJECT_VERSION, RankingConfig, WikiTitleFinder, get_redirects, is_valid_email,
+)
+from .internal.http import DEFAULT_TIMEOUT, make_session
 from .internal.text import collapse_spaces, normalize_text
 
 FEATURE_COLUMNS = 6  # sim_raw, sim_lemma, exact, exact_lemma, has_brackets, len_diff
@@ -56,7 +64,18 @@ def title_key(title: str) -> str:
 @dataclass(frozen=True)
 class BenchmarkItem:
     query: str
-    relevant: dict[str, float]  # заголовок -> градация релевантности
+    relevant: dict[str, float]  # заголовок -> градация релевантности (одна «статья» на заголовок)
+    # Заголовки-синонимы (редиректы) статьи: «Альберт Эйнштейн» -> «Эйнштейн, Альберт».
+    # Попадание в любой из них засчитывается как попадание в статью, но один раз.
+    aliases: dict[str, list[str]] = field(default_factory=dict)
+
+
+def accepted_keys(item: BenchmarkItem) -> set[str]:
+    """Все заголовки (нормализованные), которые считаются верным ответом: статьи и их алиасы."""
+    keys = {title_key(t) for t in item.relevant}
+    for names in item.aliases.values():
+        keys.update(title_key(a) for a in names)
+    return keys
 
 
 def load_benchmark(path: str | Path) -> list[BenchmarkItem]:
@@ -73,11 +92,14 @@ def load_benchmark(path: str | Path) -> list[BenchmarkItem]:
                 if isinstance(rel, list):
                     rel = {t: 1 for t in rel}
                 relevant = {str(t): float(g) for t, g in rel.items()}
+                aliases = {str(t): [str(a) for a in names] for t, names in (raw.get("aliases") or {}).items()}
+                if set(aliases) - set(relevant):
+                    raise ValueError("aliases refer to titles that are not in relevant")
                 if not query or not relevant or any(g <= 0 for g in relevant.values()):
                     raise ValueError("empty query/relevant or non-positive grade")
             except (KeyError, TypeError, ValueError, AttributeError) as e:
                 raise ValueError(f"{path}:{n}: bad benchmark line ({e})") from e
-            items.append(BenchmarkItem(query, relevant))
+            items.append(BenchmarkItem(query, relevant, aliases))
     return items
 
 
@@ -91,7 +113,10 @@ def load_benchmarks(paths: Sequence[str | Path]) -> list[BenchmarkItem]:
                 rel = dict(merged[key].relevant)
                 for title, grade in item.relevant.items():
                     rel[title] = max(grade, rel.get(title, 0.0))
-                merged[key] = BenchmarkItem(merged[key].query, rel)
+                als = {t: list(v) for t, v in merged[key].aliases.items()}
+                for title, names in item.aliases.items():
+                    als[title] = list(dict.fromkeys([*als.get(title, []), *names]))
+                merged[key] = BenchmarkItem(merged[key].query, rel, als)
             else:
                 merged[key] = item
     return list(merged.values())
@@ -102,7 +127,10 @@ def write_benchmark(items: Sequence[BenchmarkItem], path: str | Path, header: st
         for line in header.splitlines():
             f.write(f"# {line}\n")
         for item in items:
-            f.write(json.dumps({"query": item.query, "relevant": item.relevant}, ensure_ascii=False) + "\n")
+            row: dict = {"query": item.query, "relevant": item.relevant}
+            if item.aliases:
+                row["aliases"] = item.aliases
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
 def _gain(grade: float) -> float:
@@ -113,24 +141,52 @@ def dcg(gains: Sequence[float]) -> float:
     return sum(g / math.log2(i + 2) for i, g in enumerate(gains))
 
 
-def ndcg_at_k(ranked: Sequence[str], relevant: Mapping[str, float], k: int) -> float:
+def _groups(
+    relevant: Mapping[str, float], aliases: Mapping[str, Sequence[str]] | None
+) -> tuple[dict[str, int], list[float]]:
+    """
+    «Статьи» бенчмарка: ключ заголовка -> номер статьи и градации статей.
+    Алиасы ведут в ту же статью, что и их основной заголовок; заголовки с одним ключом сливаются.
+    """
+    key_to_group: dict[str, int] = {}
+    grades: list[float] = []
+    heads: list[int] = []
+    for title, grade in relevant.items():
+        key = title_key(title)
+        if key in key_to_group:
+            grades[key_to_group[key]] = max(grades[key_to_group[key]], grade)
+            heads.append(key_to_group[key])
+        else:
+            key_to_group[key] = len(grades)
+            heads.append(len(grades))
+            grades.append(grade)
+    for (title, _), group in zip(relevant.items(), heads):
+        for alias in (aliases or {}).get(title, ()):
+            key_to_group.setdefault(title_key(alias), group)
+    return key_to_group, grades
+
+
+def ndcg_at_k(
+    ranked: Sequence[str], relevant: Mapping[str, float], k: int,
+    aliases: Mapping[str, Sequence[str]] | None = None,
+) -> float:
     """
     NDCG@k с градациями: gain = 2^grade - 1, дисконт 1/log2(позиция + 1).
-    Идеальный порядок строится по ВСЕМ релевантным заголовкам, даже если их нет в выдаче.
-    Два заголовка с одним ключом (Шёлковый/Шелковый) засчитываются один раз.
+    Единица релевантности — статья: основной заголовок и его алиасы (редиректы) дают gain один раз,
+    за первое попадание. Идеальный порядок строится по ВСЕМ статьям, даже если их нет в выдаче.
     :return: значение 0..1; 0.0, если релевантных нет.
     """
-    rel = {title_key(t): g for t, g in relevant.items()}
-    ideal = dcg(sorted((_gain(g) for g in rel.values()), reverse=True)[:k])
+    key_to_group, grades = _groups(relevant, aliases)
+    ideal = dcg(sorted((_gain(g) for g in grades), reverse=True)[:k])
     if ideal == 0:
         return 0.0
-    seen: set[str] = set()
+    seen: set[int] = set()
     gains: list[float] = []
     for title in ranked[:k]:
-        key = title_key(title)
-        if key in rel and key not in seen:
-            seen.add(key)
-            gains.append(_gain(rel[key]))
+        group = key_to_group.get(title_key(title))
+        if group is not None and group not in seen:
+            seen.add(group)
+            gains.append(_gain(grades[group]))
         else:
             gains.append(0.0)
     return dcg(gains) / ideal
@@ -170,28 +226,28 @@ class Metrics:
 def build_query_data(
     query: str, relevant: Mapping[str, float],
     rows_features: Sequence[Sequence[float]], titles: Sequence[str], k: int,
+    aliases: Mapping[str, Sequence[str]] | None = None,
 ) -> QueryData | None:
     np = _np()
-    rel = {title_key(t): g for t, g in relevant.items()}
-    ideal = dcg(sorted((_gain(g) for g in rel.values()), reverse=True)[:k])
+    key_to_group, grades = _groups(relevant, aliases)
+    ideal = dcg(sorted((_gain(g) for g in grades), reverse=True)[:k])
     if ideal == 0:
         return None
-    index = {key: i for i, key in enumerate(rel)}
     n = len(titles)
     gains = np.zeros(n)
     group = np.full(n, -1, dtype=int)
     for i, title in enumerate(titles):
-        key = title_key(title)
-        if key in rel:
-            gains[i] = _gain(rel[key])
-            group[i] = index[key]
+        g = key_to_group.get(title_key(title))
+        if g is not None:
+            gains[i] = _gain(grades[g])
+            group[i] = g
     found = group[group >= 0]
     return QueryData(
         query=query,
         features=np.asarray(rows_features, dtype=float).reshape(n, FEATURE_COLUMNS),
         gains=gains, group=group, ideal_dcg=ideal,
         dup_possible=len(found) != len(set(found.tolist())),
-        relevant_total=len(rel), relevant_found=len(set(found.tolist())),
+        relevant_total=len(grades), relevant_found=len(set(found.tolist())),
     )
 
 
@@ -205,7 +261,7 @@ def build_dataset(
         qd = build_query_data(
             item.query, item.relevant,
             [f.as_row() for f in finder.features(cands)],
-            [title for title, _ in cands.rows], k,
+            [title for title, _ in cands.rows], k, item.aliases,
         )
         if qd is not None:
             data.append(qd)
@@ -243,6 +299,61 @@ def evaluate(data: Sequence[QueryData], cfg: RankingConfig, k: int) -> Metrics:
         total += float((gains * discounts[:len(gains)]).sum()) / qd.ideal_dcg
         hits += 1.0 if len(gains) and gains[0] > 0 else 0.0
     return Metrics(total / len(data), hits / len(data), len(data))
+
+
+# ---------------------------------------------------------------------------
+# Алиасы (редиректы) — нужен доступ к API Википедии
+# ---------------------------------------------------------------------------
+
+def _unique_titles(titles: Sequence[str], exclude: str) -> list[str]:
+    seen = {title_key(exclude)}
+    out: list[str] = []
+    for t in titles:
+        key = title_key(t)
+        if key not in seen:
+            seen.add(key)
+            out.append(t)
+    return out
+
+
+def expand_aliases(
+    items: Sequence[BenchmarkItem], session, *, timeout=DEFAULT_TIMEOUT, progress: bool = True,
+    max_aliases: int = 3000,
+) -> tuple[list[BenchmarkItem], list[str]]:
+    """
+    Дополняет бенчмарк редиректами: для каждого ожидаемого заголовка запрашивает у Википедии
+    статью и все ведущие на неё заголовки. Если несколько ожидаемых заголовков запроса оказались
+    одной статьёй («ООН» и «Организация Объединённых Наций»), они сливаются в одну.
+    :return: (новые элементы, заголовки, которых в Википедии нет — вероятно, опечатки)
+    """
+    from tqdm import tqdm
+    cache: dict[str, tuple[str | None, list[str]]] = {}
+    not_found: set[str] = set()
+
+    def lookup(title: str) -> tuple[str | None, list[str]]:
+        if title not in cache:
+            cache[title] = get_redirects(session, title, timeout=timeout, max_aliases=max_aliases)
+        return cache[title]
+
+    result: list[BenchmarkItem] = []
+    for item in tqdm(items, desc="Fetching redirects", disable=not progress):
+        relevant: dict[str, float] = {}
+        aliases: dict[str, list[str]] = {}
+        heads: dict[str, str] = {}               # ключ статьи -> заголовок-представитель
+        for title, grade in item.relevant.items():
+            canonical, redirects = lookup(title)
+            if canonical is None:
+                not_found.add(title)
+                relevant[title] = grade
+                continue
+            head = heads.setdefault(title_key(canonical), title)
+            relevant[head] = max(grade, relevant.get(head, 0.0))
+            aliases[head] = _unique_titles([*aliases.get(head, []), canonical, title, *redirects], head)
+        for title, names in item.aliases.items():     # ручные алиасы сохраняем
+            if title in relevant:
+                aliases[title] = _unique_titles([*aliases.get(title, []), *names], title)
+        result.append(BenchmarkItem(item.query, relevant, {t: a for t, a in aliases.items() if a}))
+    return result, sorted(not_found)
 
 
 # ---------------------------------------------------------------------------
@@ -315,6 +426,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--report", help="сохранить отчёт (метрики и веса) в JSON")
     ap.add_argument("--write-pruned", metavar="PATH",
                     help="записать бенчмарк без заголовков, которых нет в индексе, и выйти")
+    ap.add_argument("--expand-aliases", metavar="PATH",
+                    help="добавить в бенчмарк редиректы на ожидаемые статьи (запросы к API Википедии) и выйти")
     ap.add_argument("--evaluate-only", action="store_true", help="только оценить текущие веса")
     ap.add_argument("--force", action="store_true", help="сохранить веса, даже если на валидации стало не лучше")
     args = ap.parse_args(argv)
@@ -330,6 +443,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not items:
         ap.error("benchmark is empty")
 
+    if args.expand_aliases:
+        if not user_agent:
+            ap.error("--expand-aliases requires --email or --user-agent")
+        session = make_session(user_agent)
+        try:
+            expanded, not_found = expand_aliases(items, session)
+        finally:
+            session.close()
+        total = sum(len(a) for it in expanded for a in it.aliases.values())
+        write_benchmark(expanded, args.expand_aliases,
+                        f"С алиасами (редиректами) из Википедии. Исходные файлы: {', '.join(args.benchmark)}")
+        print(f"Запросов: {len(expanded)}; алиасов добавлено: {total} -> {args.expand_aliases}")
+        if not_found:
+            print(f"Статей нет в Википедии ({len(not_found)}), проверьте написание:")
+            for title in not_found:
+                print(f"  {title}")
+        return 0
+
     with WikiTitleFinder(user_agent, args.data_dir, ranking=base) as finder:
         present: dict[str, bool] = {}
 
@@ -341,8 +472,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         missing = [(it.query, t) for it in items for t in it.relevant if not exists(t)]
 
         if args.write_pruned:
-            kept = [BenchmarkItem(it.query, {t: g for t, g in it.relevant.items() if exists(t)})
-                    for it in items]
+            kept = []
+            for it in items:
+                rel = {t: g for t, g in it.relevant.items() if exists(t)}
+                kept.append(BenchmarkItem(it.query, rel, {t: a for t, a in it.aliases.items() if t in rel}))
             kept = [it for it in kept if it.relevant]
             write_benchmark(kept, args.write_pruned,
                             f"Очищено от заголовков, которых нет в индексе. Исходные файлы: {', '.join(args.benchmark)}")

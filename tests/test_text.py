@@ -50,3 +50,27 @@ def test_summary_cleanup_and_limits():
     assert make_summary("Один два три четыре пять шесть семь.", max_chars=15) == "Один два три..."
     assert make_summary("Слово", max_chars=3) == "Сло..."  # длинное слово режется как есть
     assert make_summary(None) is None and make_summary("   ") is None and make_summary("(только скобки)") is None
+
+
+def test_prune_function_words_only_drops_words_missing_from_reference():
+    from wiki_search.internal.text import prune_function_words, split_words
+    assert prune_function_words(split_words("из Нижнего Новгорода"), split_words("Нижний Новгород")) == ["нижнего", "новгорода"]
+    assert prune_function_words(split_words("горе от ума"), split_words("Горе от ума")) == ["горе", "от", "ума"]   # есть в заголовке
+    assert prune_function_words(split_words("и на"), split_words("Что-то")) == ["и", "на"]                       # не обнуляем
+    assert split_words("Нью-Йорк") == split_words("нью йорк") == ["нью", "йорк"] and split_words("Тёмная") == ["темная"]
+
+
+def test_lemma_variants():
+    from wiki_search.internal.lemmatizer import Lemmatizer
+    lem = Lemmatizer()
+    variants = lem.lemma_variants("юлия")
+    assert variants[0] == lem.lemma("юлия") and "юлий" in variants
+    assert lem.lemma_variants("python") == ("python",) and lem.lemma_variants("2024") == ("2024",)
+    assert lem.lemma_variants("шелкового")[0] == lem.lemma("шелкового")
+
+
+def test_split_tokens_keeps_significant_symbols_only():
+    from wiki_search.internal.text import split_tokens
+    assert split_tokens("C++") == ["c", "+", "+"] and split_tokens("Футбол+") == ["футбол", "+"]
+    assert split_tokens("Ромео + Джульетта") == ["ромео", "+", "джульетта"]
+    assert split_tokens("Нью-Йорк, США (город)") == ["нью", "йорк", "сша", "город"]

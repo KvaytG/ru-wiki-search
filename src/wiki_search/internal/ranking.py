@@ -1,5 +1,5 @@
 #
-# ranking.py
+# ranking.py — веса формулы ранжирования
 #
 from __future__ import annotations
 
@@ -10,6 +10,15 @@ from pathlib import Path
 
 @dataclass(frozen=True)
 class RankingConfig:
+    """
+    Веса формулы итогового скора (см. scoring.combine).
+
+    Значения по умолчанию подобраны вручную. Чтобы подобрать их по метрике NDCG на
+    собственном бенчмарке, используйте ``python -m wiki_search.tuning`` (см. README).
+
+    Обратите внимание: ``w_sim`` — общий масштаб, ранжирование зависит только от его
+    соотношения с ``exact_bonus`` и ``w_len_penalty``, поэтому при подборе он фиксируется.
+    """
     w_sim: float = 2.1599              # масштаб схожести
     w_raw_ratio: float = 0.3250        # доля схожести «сырых» строк (остальное — леммы)
     exact_bonus: float = 0.3274        # бонус за точное совпадение строки

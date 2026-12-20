@@ -28,11 +28,11 @@ def test_index_contents(index_dir):
     fts, short = titles_in(index_dir / DB_NAME)
     assert "Python" in fts and "Скайп (Skype)" in fts and "iPhone" in fts and "Wi-Fi" in fts  # латиница
     assert "Мир" in fts and "МИР" in fts                                                       # без дедупа по регистру
-    assert sorted(short) == ["ИИ", "РА", "Ра"]                                                  # короткие отдельно
+    assert sorted(short) == sorted(["C", "Ом", "ИИ", "РА", "Ра"])                                  # короткие отдельно
     assert "漢字" not in fts and "Страница с иероглифом 漢" not in fts                         # иероглифы отсекаются
     meta = read_meta(index_dir / DB_NAME)
     assert meta["schema_version"] == str(SCHEMA_VERSION)
-    assert int(meta["row_count"]) == len(fts) and int(meta["short_count"]) == 3
+    assert int(meta["row_count"]) == len(fts) and int(meta["short_count"]) == 5
     assert not (index_dir / ARCHIVE_NAME).exists()  # архив удалён после успешной сборки
 
 
@@ -129,6 +129,8 @@ def test_concurrent_start_builds_once(tmp_path, monkeypatch):
     [t.start() for t in threads]; [t.join() for t in threads]
     assert not errors and count["n"] == 1
 
+
+# -- скачивание: локальный HTTP-сервер ---------------------------------------------
 
 PAYLOAD = gzip.compress("\n".join(TITLES).encode())
 

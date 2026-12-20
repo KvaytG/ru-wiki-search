@@ -18,11 +18,17 @@ _PROJECT_URL = "https://github.com/KvaytG/ru-wiki-search"
 
 @dataclass(frozen=True)
 class SearchResult:
-    title: str                       # заголовок статьи (после разрешения редиректов)
-    url: str                         # url
-    summary: str | None              # саммари
-    matched_title: str               # заголовок из локального индекса, который совпал с запросом
-    description: str | None = None   # короткое описание из Викиданных
+    """
+    Найденная статья.
+
+    Для совместимости с версиями до 1.3 поддерживается доступ как к словарю:
+    ``result["title"]``, ``result.get("summary")``, ``result.as_dict()``.
+    """
+    title: str                  # заголовок статьи (после разрешения редиректов)
+    url: str
+    summary: str | None
+    matched_title: str          # заголовок из локального индекса, который совпал с запросом
+    description: str | None = None   # короткое описание из Викиданных («российский поэт»)
     is_disambiguation: bool = False  # страница значений
 
     def __getitem__(self, key: str) -> Any:
@@ -47,15 +53,18 @@ class WikiSearcher:
     :param email: контактный e-mail для User-Agent (требование Викимедиа). Либо передайте
         готовый ``user_agent``.
     :param data_dir: где хранить индекс (по умолчанию — кэш пользователя, см. README).
-    :param ranking: веса формулы ранжирования.
+    :param ranking: веса формулы ранжирования (см. ``python -m wiki_search.tuning``).
     :param summary_sentences: сколько предложений оставлять в summary.
     :param max_summary_chars: ограничение длины summary (по границе слова), None — без ограничения.
+    :param skip_disambiguation: если лучший кандидат оказался страницей значений, брать следующего
+        (страница значений возвращается, только если других подходящих нет). По умолчанию выключено.
     :param fallback_candidates: сколько лучших заголовков пробовать, если статья
-        ненайденного заголовка не существует.
+        не найденного заголовка не существует.
     :param session: свой ``requests.Session`` (кэш, прокси); по умолчанию создаётся собственная.
     :param load_index: загружать индекс сразу. Первый запуск скачивает дамп и строит индекс
         (минуты); передайте False и вызовите ``load()`` позже, если конструктор не должен блокироваться.
     """
+
     def __init__(
         self,
         email: str | None = None,
@@ -66,6 +75,7 @@ class WikiSearcher:
         summary_sentences: int = 2,
         max_summary_chars: int | None = None,
         fallback_candidates: int = 5,
+        skip_disambiguation: bool = False,
         timeout=DEFAULT_TIMEOUT,
         session: requests.Session | None = None,
         show_progress: bool = True,
@@ -91,10 +101,14 @@ class WikiSearcher:
         self._summary_sentences = summary_sentences
         self._max_summary_chars = max_summary_chars
         self._fallback_candidates = max(1, fallback_candidates)
+        self._skip_disambiguation = skip_disambiguation
         if load_index:
             self.load()
 
+    # -- жизненный цикл ------------------------------------------------------
+
     def load(self) -> None:
+        """Загружает индекс (при первом запуске скачивает дамп и строит его)."""
         self._finder.load()
 
     def close(self) -> None:
@@ -109,9 +123,13 @@ class WikiSearcher:
         self.close()
 
     def index_info(self) -> dict[str, str]:
+        """Метаданные индекса: ``dump_last_modified``, ``row_count``, ``built_at``..."""
         return self._finder.info()
 
+    # -- поиск ------------------------------------------------------------------
+
     def suggest(self, query: str, limit: int = 5) -> list[str]:
+        """Лучшие заголовки по запросу. Только локальный индекс, без сетевых запросов."""
         return self._finder.find(query, max(1, limit)) if query.strip() else []
 
     def _fetch(self, matched_title: str) -> SearchResult | None:
@@ -128,22 +146,40 @@ class WikiSearcher:
         )
 
     def search(self, query: str) -> SearchResult | None:
+        """
+        Лучшая статья по запросу. Если страница лучшего заголовка уже удалена,
+        берётся следующий кандидат (до ``fallback_candidates``).
+        Сетевые сбои приводят к ``WikiApiError``; «не найдено» — к ``None``.
+        """
+        disambiguation: SearchResult | None = None
         for title in self.suggest(query, self._fallback_candidates):
             result = self._fetch(title)
-            if result is not None:
-                return result
-        return None
+            if result is None:
+                continue
+            if self._skip_disambiguation and result.is_disambiguation:
+                disambiguation = disambiguation or result
+                continue
+            return result
+        return disambiguation
 
     def search_many(self, query: str, limit: int = 5) -> list[SearchResult]:
+        """
+        До ``limit`` разных статей по убыванию релевантности. Заголовки-редиректы,
+        ведущие на одну статью, схлопываются. По одному сетевому запросу на кандидата.
+        """
         limit = max(1, limit)
         results: list[SearchResult] = []
+        disambiguations: list[SearchResult] = []
         seen: set[str] = set()
         for title in self.suggest(query, max(limit * 3, self._fallback_candidates)):
             result = self._fetch(title)
             if result is None or result.title in seen:
                 continue
             seen.add(result.title)
+            if self._skip_disambiguation and result.is_disambiguation:
+                disambiguations.append(result)
+                continue
             results.append(result)
             if len(results) >= limit:
                 break
-        return results
+        return (results + disambiguations)[:limit]

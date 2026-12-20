@@ -8,10 +8,12 @@ from dataclasses import dataclass
 from rapidfuzz import fuzz
 
 from .ranking import RankingConfig
+from .text import prune_function_words, split_tokens
 
 
 @dataclass(frozen=True, slots=True)
 class Features:
+    """Признаки, не зависящие от весов (их можно посчитать один раз и перебирать веса)."""
     sim_raw: float        # схожесть сырых строк, 0..1
     sim_lemma: float      # схожесть строк лемм, 0..1
     exact: bool           # строки совпали полностью
@@ -33,16 +35,29 @@ def _sim(a: str, b: str) -> float:
 def extract_features(
     query_lower: str, query_lemmas: str, title: str, title_lemmas: str
 ) -> Features:
-    t_clean = title.strip().lower()
-    sim_raw = _sim(query_lower, t_clean)
-    sim_lemma = _sim(query_lemmas, title_lemmas) if (query_lemmas and title_lemmas) else sim_raw
+    """
+    Слова сравниваются без регистра и большинства знаков препинания, с ё=е: «Нью Йорк» = «Нью-Йорк»,
+    «Москва река» = «Москва (река)». Символы + # & @ % значимы: «Футбол+» не равен «Футбол». Служебные слова запроса, которых нет в заголовке, игнорируются
+    («на Байкале» ~ «Байкал»), а служебные слова заголовка, которых нет в запросе, остаются и снижают
+    схожесть («В Москве» хуже «Москвы» для запроса «Москве»).
+
+    :param query_lower: ``query.strip().lower()``
+    :param query_lemmas: леммы запроса через пробел
+    """
+    q_words, t_words = split_tokens(query_lower), split_tokens(title)
+    ql_words, tl_words = query_lemmas.split(), title_lemmas.split()
+    q_eff = prune_function_words(q_words, t_words)
+    ql_eff = prune_function_words(ql_words, tl_words)
+
+    sim_raw = _sim(" ".join(q_eff), " ".join(t_words))
+    sim_lemma = _sim(" ".join(ql_eff), " ".join(tl_words)) if (ql_words and tl_words) else sim_raw
     return Features(
         sim_raw=sim_raw,
         sim_lemma=sim_lemma,
-        exact=query_lower == t_clean,
-        exact_lemma=bool(query_lemmas) and query_lemmas == title_lemmas,
+        exact=q_words == t_words,                      # все слова, включая служебные
+        exact_lemma=bool(ql_words) and ql_eff == tl_words,
         has_brackets="(" in title,
-        len_diff=abs(len(query_lower) - len(t_clean)),
+        len_diff=abs(len(query_lower) - len(title.strip().lower())),
     )
 
 

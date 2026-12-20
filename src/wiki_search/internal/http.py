@@ -1,5 +1,5 @@
 #
-# http.py
+# http.py — общая HTTP-сессия: User-Agent, повторы при сбоях, таймауты
 #
 from __future__ import annotations
 

@@ -5,6 +5,7 @@ from wiki_search import SearchResult, WikiApiError, WikiSearcher
 
 
 class Router(Session):
+    """Отвечает по заголовку из URL: словарь {'Заголовок_с_подчёркиваниями': Resp}."""
     def __init__(self, routes):
         super().__init__()
         self.routes = routes
@@ -94,3 +95,35 @@ def test_context_manager_and_lazy_load(index_dir):
         s.load()
         assert s.index_info()["schema_version"] == "2"
     assert s._finder._conn is None
+
+
+def disamb(title):
+    r = page(title)
+    r._data["type"] = "disambiguation"
+    return r
+
+
+def test_skip_disambiguation_takes_next_candidate(index_dir):
+    routes = {"Москва": disamb("Москва"), "Москва_(значения)": page("Москва (значения)")}
+    keep = WikiSearcher("me@example.com", data_dir=index_dir, session=Router(routes), show_progress=False)
+    assert keep.search("Москва").is_disambiguation                       # по умолчанию — как раньше
+
+    skip = WikiSearcher("me@example.com", data_dir=index_dir, session=Router(routes), show_progress=False,
+                        skip_disambiguation=True)
+    assert skip.search("Москва").matched_title == "Москва (значения)"   # страницу значений пропустили
+
+
+def test_skip_disambiguation_falls_back_to_disambiguation_page_if_nothing_else(index_dir):
+    only = WikiSearcher("me@example.com", data_dir=index_dir, session=Router({"Москва": disamb("Москва")}),
+                        show_progress=False, skip_disambiguation=True)
+    result = only.search("Москва")
+    assert result is not None and result.is_disambiguation                # лучше страница значений, чем ничего
+
+
+def test_skip_disambiguation_in_search_many(index_dir):
+    routes = {"Москва": disamb("Москва"), "Москва_(значения)": page("Москва (значения)"),
+              "Москва_—_Санкт-Петербург": page("Москва — Санкт-Петербург")}
+    s = WikiSearcher("me@example.com", data_dir=index_dir, session=Router(routes), show_progress=False,
+                     skip_disambiguation=True)
+    results = s.search_many("Москва", limit=3)
+    assert [r.is_disambiguation for r in results] == [False, False, True]   # страницы значений — в конец
